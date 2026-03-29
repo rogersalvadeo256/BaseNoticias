@@ -1,0 +1,23 @@
+{
+  "name": "basenoticias",
+  "version": "1.0.0",
+  "description": "Base inicial para ingestao de noticias RSS do g1 com Sequelize",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "sync:rss": "node src/index.js --once",
+    "db:migrate": "sequelize-cli db:migrate",
+    "db:migrate:undo": "sequelize-cli db:migrate:undo"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "dotenv": "^17.3.1",
+    "fast-xml-parser": "^5.5.9",
+    "sanitize-html": "^2.17.2",
+    "sequelize": "^6.37.8",
+    "sequelize-cli": "^6.6.5",
+    "tedious": "^19.2.1"
+  }
+}
