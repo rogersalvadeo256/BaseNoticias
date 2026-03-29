@@ -1,51 +1,30 @@
 const { Op } = require('sequelize');
+const dayjs = require('dayjs');
 const env = require('../config/env');
 const News = require('../models/news');
 const DailySummary = require('../models/dailySummary');
+const TelegramUser = require('../models/telegramUser');
 const { generateText } = require('./ollamaClient');
+const { sendSummaryToUsers } = require('./telegramClient');
 
-const parseOffsetToMinutes = (offset) => {
-  const normalized = String(offset || '').trim();
-  const match = normalized.match(/^([+-])(\d{2}):(\d{2})$/);
-  if (!match) {
-    throw new Error(`Invalid NEWS_TIMEZONE_OFFSET: ${offset}. Use format +/-HH:MM`);
-  }
+const initialDateStart = dayjs(env.dataInicial).startOf('day').toDate();
 
-  const sign = match[1] === '-' ? -1 : 1;
-  const hours = Number(match[2]);
-  const minutes = Number(match[3]);
-  return sign * (hours * 60 + minutes);
-};
-
-const offsetMinutes = parseOffsetToMinutes(env.newsTimezoneOffset);
-
-const toDateOnly = (date) => {
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(date.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-};
+const toDateOnly = (date) => dayjs(date).format('YYYY-MM-DD');
 
 const addDaysDateOnly = (dateOnly, days) => {
-  const date = new Date(`${dateOnly}T00:00:00.000Z`);
-  date.setUTCDate(date.getUTCDate() + days);
-  return toDateOnly(date);
-};
-
-const toUtcStartFromOffsetDateOnly = (dateOnly) => {
-  return new Date(`${dateOnly}T00:00:00${env.newsTimezoneOffset}`);
+  return dayjs(dateOnly).add(days, 'day').format('YYYY-MM-DD');
 };
 
 const getDayRange = (dateOnly) => {
-  const start = toUtcStartFromOffsetDateOnly(dateOnly);
-  const end = toUtcStartFromOffsetDateOnly(addDaysDateOnly(dateOnly, 1));
+  const start = dayjs(dateOnly).startOf('day').toDate();
+  const end = dayjs(dateOnly).add(1, 'day').startOf('day').toDate();
   return { start, end };
 };
 
 const buildDailyPrompt = (dateOnly, newsItems) => {
   const lines = newsItems.map((item, index) => {
     const title = item.title || 'Sem titulo';
-    const summary = item.aiSummary || item.description || 'Sem conteudo';
+    const summary = item.aiSummary || 'Sem conteudo';
     return `${index + 1}. TITULO: ${title}\nRESUMO: ${summary}`;
   });
 
@@ -64,25 +43,91 @@ const buildDailyPrompt = (dateOnly, newsItems) => {
   ].join('\n');
 };
 
-const summarizeDay = async (dateOnly) => {
-  const { start, end } = getDayRange(dateOnly);
+const getCurrentDateOnly = () => {
+  return toDateOnly(new Date());
+};
 
-  const newsItems = await News.findAll({
+const hasValidAiSummary = (text) => {
+  return Boolean(text && String(text).trim());
+};
+
+const evaluateDayForSummary = async (dateOnly) => {
+  if (dateOnly < env.dataInicial) {
+    return {
+      canGenerate: false,
+      reason: 'before-initial-date',
+      date: dateOnly,
+      initialDate: env.dataInicial
+    };
+  }
+
+  const todayDateOnly = getCurrentDateOnly();
+  if (dateOnly >= todayDateOnly) {
+    return {
+      canGenerate: false,
+      reason: 'day-not-closed',
+      date: dateOnly,
+      todayDateOnly
+    };
+  }
+
+  const existing = await DailySummary.findOne({ where: { summaryDate: dateOnly } });
+  if (existing) {
+    return {
+      canGenerate: false,
+      reason: 'already-generated',
+      date: dateOnly,
+      newsCount: existing.newsCount
+    };
+  }
+
+  const { start, end } = getDayRange(dateOnly);
+  const queryStart = start > initialDateStart ? start : initialDateStart;
+  const allNewsItems = await News.findAll({
     where: {
       publishedAt: {
-        [Op.gte]: start,
+        [Op.gte]: queryStart,
         [Op.lt]: end
-      },
-      aiSummary: {
-        [Op.ne]: null
       }
     },
     order: [['publishedAt', 'ASC']]
   });
 
-  if (newsItems.length === 0) {
-    return { created: false, reason: 'no-news' };
+  if (allNewsItems.length === 0) {
+    return {
+      canGenerate: false,
+      reason: 'no-news',
+      date: dateOnly,
+      newsCount: 0
+    };
   }
+
+  const readyNewsItems = allNewsItems.filter((item) => hasValidAiSummary(item.aiSummary));
+  if (readyNewsItems.length !== allNewsItems.length) {
+    return {
+      canGenerate: false,
+      reason: 'pending-ai-summaries',
+      date: dateOnly,
+      newsCount: allNewsItems.length,
+      readyCount: readyNewsItems.length
+    };
+  }
+
+  return {
+    canGenerate: true,
+    date: dateOnly,
+    newsCount: allNewsItems.length,
+    newsItems: readyNewsItems
+  };
+};
+
+const summarizeDay = async (dateOnly) => {
+  const eligibility = await evaluateDayForSummary(dateOnly);
+  if (!eligibility.canGenerate) {
+    return { created: false, ...eligibility };
+  }
+
+  const newsItems = eligibility.newsItems;
 
   const prompt = buildDailyPrompt(dateOnly, newsItems);
   const summary = await generateText({
@@ -94,35 +139,66 @@ const summarizeDay = async (dateOnly) => {
     return { created: false, reason: 'empty-summary' };
   }
 
-  const existing = await DailySummary.findOne({ where: { summaryDate: dateOnly } });
-  if (existing) {
-    await existing.update({
-      summary,
-      newsCount: newsItems.length,
-      modelName: env.ollama.dailySummaryModel
-    });
-    return { created: true, updated: true, date: dateOnly, newsCount: newsItems.length };
-  }
-
-  await DailySummary.create({
+  const dailySummary = await DailySummary.create({
     summaryDate: dateOnly,
     summary,
     newsCount: newsItems.length,
-    modelName: env.ollama.dailySummaryModel
+    modelName: env.ollama.dailySummaryModel,
+    enviado: false
   });
 
-  return { created: true, updated: false, date: dateOnly, newsCount: newsItems.length };
+  // Try to send to telegram users
+  const telegramUsers = await TelegramUser.findAll({
+    where: { ativo: true }
+  });
+
+  let telegramSent = 0;
+  let telegramFailed = 0;
+
+  if (telegramUsers.length > 0) {
+    try {
+      const telegramResult = await sendSummaryToUsers(dailySummary, telegramUsers);
+      telegramSent = telegramResult.sent;
+      telegramFailed = telegramResult.failed;
+
+      if (telegramResult.sent > 0) {
+        await dailySummary.update({ enviado: true });
+        console.log(`[TELEGRAM] Sent to ${telegramResult.sent} users`);
+      }
+
+      if (telegramResult.errors.length > 0) {
+        console.error('[TELEGRAM] Errors:', telegramResult.errors);
+      }
+    } catch (error) {
+      console.error('[TELEGRAM] Error sending summary:', error.message);
+    }
+  }
+
+  return {
+    created: true,
+    updated: false,
+    date: dateOnly,
+    newsCount: newsItems.length,
+    telegramSent,
+    telegramFailed
+  };
 };
 
 const getPreviousDayDateOnly = () => {
-  const now = new Date();
-  const offsetNow = new Date(now.getTime() + offsetMinutes * 60 * 1000);
-  const currentOffsetDate = toDateOnly(offsetNow);
-  return addDaysDateOnly(currentOffsetDate, -1);
+  const currentDateOnly = getCurrentDateOnly();
+  return addDaysDateOnly(currentDateOnly, -1);
 };
 
 const runDailySummaryForPreviousDay = async () => {
   const targetDate = getPreviousDayDateOnly();
+  if (targetDate < env.dataInicial) {
+    return {
+      created: false,
+      reason: 'before-initial-date',
+      date: targetDate,
+      initialDate: env.dataInicial
+    };
+  }
   return summarizeDay(targetDate);
 };
 
@@ -141,21 +217,51 @@ const runCatchUpDailySummaries = async () => {
 };
 
 const msUntilNextStartOfDay = () => {
-  const nowMs = Date.now();
-  const shiftedNow = new Date(nowMs + offsetMinutes * 60 * 1000);
+  const now = dayjs();
+  const next = now.add(1, 'day').startOf('day').add(5, 'second');
+  return Math.max(next.diff(now), 0);
+};
 
-  const nextShiftedMs = Date.UTC(
-    shiftedNow.getUTCFullYear(),
-    shiftedNow.getUTCMonth(),
-    shiftedNow.getUTCDate() + 1,
-    0,
-    0,
-    5,
-    0
-  );
+const resendPendingSummaries = async () => {
+  const pendingSummaries = await DailySummary.findAll({
+    where: { enviado: false }
+  });
 
-  const nextUtcMs = nextShiftedMs - offsetMinutes * 60 * 1000;
-  return nextUtcMs - nowMs;
+  if (pendingSummaries.length === 0) {
+    console.log('[TELEGRAM] No pending summaries to resend');
+    return { resent: 0, failed: 0 };
+  }
+
+  const telegramUsers = await TelegramUser.findAll({
+    where: { ativo: true }
+  });
+
+  if (telegramUsers.length === 0) {
+    console.log('[TELEGRAM] No active telegram users, skipping resend');
+    return { resent: 0, failed: 0 };
+  }
+
+  let resent = 0;
+  let failed = 0;
+
+  for (const summary of pendingSummaries) {
+    try {
+      const telegramResult = await sendSummaryToUsers(summary, telegramUsers);
+
+      if (telegramResult.sent > 0) {
+        await summary.update({ enviado: true });
+        resent += 1;
+        console.log(`[TELEGRAM] Resent summary for ${summary.summaryDate}`);
+      } else {
+        failed += 1;
+      }
+    } catch (error) {
+      failed += 1;
+      console.error(`[TELEGRAM] Failed to resend summary for ${summary.summaryDate}:`, error.message);
+    }
+  }
+
+  return { resent, failed };
 };
 
 const scheduleDailySummaryJob = () => {
@@ -179,5 +285,6 @@ const scheduleDailySummaryJob = () => {
 module.exports = {
   runDailySummaryForPreviousDay,
   runCatchUpDailySummaries,
+  resendPendingSummaries,
   scheduleDailySummaryJob
 };

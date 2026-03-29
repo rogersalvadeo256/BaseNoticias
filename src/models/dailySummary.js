@@ -26,6 +26,11 @@ const DailySummary = sequelize.define(
     modelName: {
       type: DataTypes.STRING(100),
       allowNull: false
+    },
+    enviado: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false
     }
   },
   {

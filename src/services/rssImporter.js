@@ -5,6 +5,13 @@ const env = require('../config/env');
 const News = require('../models/news');
 const { generateText } = require('./ollamaClient');
 
+const initialDateStart = new Date(`${env.dataInicial}T00:00:00`);
+
+const isOnOrAfterInitialDate = (publishedAt) => {
+  if (!publishedAt) return false;
+  return publishedAt >= initialDateStart;
+};
+
 const parser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
@@ -149,6 +156,12 @@ const importFromRss = async (rssUrl) => {
     const normalized = normalizeItem(item);
 
     if (!normalized.guid || !normalized.title || !normalized.link) {
+      skipped += 1;
+      continue;
+    }
+
+    // Ignore anything before configured initial date.
+    if (!isOnOrAfterInitialDate(normalized.publishedAt)) {
       skipped += 1;
       continue;
     }
